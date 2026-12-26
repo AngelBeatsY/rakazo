@@ -482,7 +482,7 @@ export async function updateMemoryProviderDefaultScope(
       actor,
       { provider, settings, credentials, defaultMemoryScope: input.defaultMemoryScope },
       account.secret.id,
-      account.accountRefusedAt,
+      true,
     );
   }
   const updated = await withTransactionRetry(() =>
@@ -518,7 +518,7 @@ async function saveAccountConnection(
   actor: Actor,
   value: AccountMemoryProviderValue,
   replacesSecretId?: string | null,
-  accountRefusedAt: Date | null = null,
+  preserveRefusal = false,
 ) {
   const stored = await deps.secrets.put(JSON.stringify(value), {
     operationId: "memory-provider-config",
@@ -527,7 +527,11 @@ async function saveAccountConnection(
     userId: actor.userId,
     signal: new AbortController().signal,
   });
-  let saved: { savedAt: Date; replaced: Array<{ id: string; ciphertext: string }> };
+  let saved: {
+    savedAt: Date;
+    replaced: Array<{ id: string; ciphertext: string }>;
+    accountRefusedAt: Date | null;
+  };
   try {
     saved = await withTransactionRetry(() =>
       deps.prisma.$transaction(
@@ -535,11 +539,12 @@ async function saveAccountConnection(
           const replaced = await tx.secret.findMany({
             where: accountMemoryProviderWhere(actor.userId),
             orderBy: { createdAt: "desc" },
-            select: { id: true, ciphertext: true },
+            select: { id: true, ciphertext: true, accountRefusedAt: true },
           });
           if (replacesSecretId !== undefined && (replaced[0]?.id ?? null) !== replacesSecretId) {
             throw connectionChanged();
           }
+          const accountRefusedAt = preserveRefusal ? (replaced[0]?.accountRefusedAt ?? null) : null;
           const secret = await tx.secret.create({
             data: {
               id: stored.id,
@@ -552,7 +557,7 @@ async function saveAccountConnection(
             },
           });
           await tx.secret.deleteMany({ where: { id: { in: replaced.map((row) => row.id) } } });
-          return { savedAt: secret.createdAt, replaced };
+          return { savedAt: secret.createdAt, replaced, accountRefusedAt };
         },
         { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
       ),
@@ -566,7 +571,7 @@ async function saveAccountConnection(
     ...value,
     secretId: stored.id,
     updatedAt: saved.savedAt,
-    accountRefusedAt,
+    accountRefusedAt: saved.accountRefusedAt,
   });
 }
 
