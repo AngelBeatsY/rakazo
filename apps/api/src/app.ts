@@ -292,7 +292,7 @@ async function buildApp(overrides: CreateAppOverrides): Promise<AppHandles> {
       unreferencedMachines: machineCleanupRecords(jobs),
       remoteDiskHome: home instanceof RemoteDiskAgentHomeStore ? home : undefined,
     }));
-  const memoryProviders = new SpaceMemoryProviderResolver(prisma, secrets);
+  const memoryProviders = new SpaceMemoryProviderResolver(prisma, secrets, events);
   const oauthLogins = new PiOAuthLogins<ModelCredential>(undefined, { prisma, secrets }, (ended) =>
     recordSignInEnded(analytics, ended),
   );

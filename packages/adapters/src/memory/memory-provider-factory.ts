@@ -7,8 +7,8 @@ import type {
 } from "@rakazo/adapter-kit";
 import type { MemoryProviderDescriptor } from "@rakazo/contracts";
 import { settingsFieldProblem, visibleSettingsFields } from "@rakazo/core";
-import type { PrismaClient } from "@rakazo/db";
-import { isOwnerRole, runAsSystem } from "@rakazo/db";
+import type { PrismaClient, ThreadEvents } from "@rakazo/db";
+import { accountPreferencesChangesScope, isOwnerRole, runAsSystem } from "@rakazo/db";
 import { bestEffort, getLogger } from "@rakazo/logging";
 import {
   ACCOUNT_MEMORY_PROVIDER_KIND,
@@ -215,6 +215,8 @@ export interface EffectiveMemoryProvider {
   connectionVersion: string;
   secretId: string;
   accountRefusedAt: Date | null;
+  /** Topic scope for `memory` change signals when this connection's refusal status changes. */
+  changeScope: string;
   loadCredentials(): Promise<Record<string, string>>;
 }
 
@@ -247,6 +249,7 @@ export async function findEffectiveMemoryProvider(
       connectionVersion: JSON.stringify([own.id, own.secretId, own.provider]),
       secretId: own.secretId,
       accountRefusedAt: secret.accountRefusedAt ?? null,
+      changeScope: spaceId,
     };
   }
   const owners = await prisma.spaceMember.findMany({
@@ -283,48 +286,58 @@ export async function findEffectiveMemoryProvider(
     ]),
     secretId: account.secret.id,
     accountRefusedAt: account.accountRefusedAt,
+    changeScope: accountPreferencesChangesScope(ownerId),
     loadCredentials: async () => account.credentials,
   };
 }
 
+type MemoryChangeEvents = Pick<ThreadEvents, "publishSpaceChange">;
+
 async function recordAccountRefusal(
   prisma: EffectiveMemoryClient,
   secretId: string,
-  refused: boolean,
+  changeScope: string,
+  events?: MemoryChangeEvents,
 ): Promise<void> {
-  await bestEffort(
-    refused ? "record memory account refusal" : "clear memory account refusal",
+  const updated = await bestEffort(
+    "record memory account refusal",
     runAsSystem("update memory provider refusal state", () =>
       prisma.secret.updateMany({
         where: {
           id: secretId,
           kind: { in: ["memory-provider", ACCOUNT_MEMORY_PROVIDER_KIND] },
-          accountRefusedAt: refused ? null : { not: null },
+          accountRefusedAt: null,
         },
-        data: { accountRefusedAt: refused ? new Date() : null },
+        data: { accountRefusedAt: new Date() },
       }),
     ),
   );
+  if (updated?.count) {
+    await bestEffort(
+      "publish memory account refusal",
+      events?.publishSpaceChange?.(changeScope, "memory"),
+    );
+  }
 }
 
-/** Records a connection's account refusal on its secret once, and clears it if a later call succeeds. */
+/**
+ * Records a connection's account refusal on its secret once. Cleared only when the owner saves
+ * the connection (which re-probes the provider), never by local no-op calls like `purgeHistory`.
+ */
 function trackMemoryAccountRefusal(
   prisma: EffectiveMemoryClient,
   secretId: string,
+  changeScope: string,
   initiallyRefused: boolean,
   provider: SemanticMemoryProvider,
+  events?: MemoryChangeEvents,
 ): SemanticMemoryProvider {
   let refused = initiallyRefused;
   async function observe<T extends SemanticMemoryResponse<unknown>>(call: Promise<T>): Promise<T> {
     const result = await call;
-    if (!result.ok && result.accountRefused) {
-      if (!refused) {
-        refused = true;
-        await recordAccountRefusal(prisma, secretId, true);
-      }
-    } else if (result.ok && refused) {
-      refused = false;
-      await recordAccountRefusal(prisma, secretId, false);
+    if (!result.ok && result.accountRefused && !refused) {
+      refused = true;
+      await recordAccountRefusal(prisma, secretId, changeScope, events);
     }
     return result;
   }
@@ -361,6 +374,7 @@ export class SpaceMemoryProviderResolver implements MemoryProviderResolver {
   constructor(
     private readonly prisma: EffectiveMemoryClient,
     private readonly secrets: Pick<SecretStore, "load">,
+    private readonly events?: MemoryChangeEvents,
   ) {}
 
   async resolve(
@@ -392,8 +406,10 @@ export class SpaceMemoryProviderResolver implements MemoryProviderResolver {
       provider: trackMemoryAccountRefusal(
         this.prisma,
         config.secretId,
+        config.changeScope,
         config.accountRefusedAt !== null,
         provider,
+        this.events,
       ),
       defaultScope: config.defaultMemoryScope,
     };

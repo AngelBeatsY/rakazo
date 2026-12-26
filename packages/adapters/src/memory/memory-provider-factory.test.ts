@@ -322,12 +322,16 @@ describe("SpaceMemoryProviderResolver", () => {
     vi.unstubAllEnvs();
   });
 
-  it("records accountRefusedAt once on refusal and clears it when a later call succeeds", async () => {
-    const { resolver, prisma } = resolverFor(JSON.stringify({ apiKey: "fake-key" }), {
+  it("records accountRefusedAt once, publishes a memory signal, and keeps it until saved", async () => {
+    const { prisma, secrets } = resolverFor(JSON.stringify({ apiKey: "fake-key" }), {
       provider: "hindsight",
     });
     const updateMany = vi.fn(async () => ({ count: 1 }));
     Object.assign(prisma, { secret: { updateMany } });
+    const publishSpaceChange = vi.fn(async () => undefined);
+    const resolver = new SpaceMemoryProviderResolver(prisma as never, secrets as never, {
+      publishSpaceChange,
+    });
 
     const fetchMock = vi
       .fn()
@@ -363,22 +367,13 @@ describe("SpaceMemoryProviderResolver", () => {
       },
       data: { accountRefusedAt: expect.any(Date) },
     });
+    expect(publishSpaceChange).toHaveBeenCalledTimes(1);
+    expect(publishSpaceChange).toHaveBeenCalledWith("space-1", "memory");
 
-    // Repeated refusals on the same resolved provider do not rewrite the timestamp.
+    // Repeated refusals and later calls do not rewrite or clear the marker (only saving clears it).
+    await resolved!.provider.recall(req, ctx);
     await resolved!.provider.recall(req, ctx);
     expect(updateMany).toHaveBeenCalledTimes(1);
-
-    // Once the provider recovers, the refusal marker clears.
-    const recovered = await resolved!.provider.recall(req, ctx);
-    expect(recovered).toMatchObject({ ok: true });
-    expect(updateMany).toHaveBeenCalledTimes(2);
-    expect(updateMany).toHaveBeenLastCalledWith({
-      where: {
-        id: "secret-1",
-        kind: { in: ["memory-provider", "memory-provider-account"] },
-        accountRefusedAt: { not: null },
-      },
-      data: { accountRefusedAt: null },
-    });
+    expect(publishSpaceChange).toHaveBeenCalledTimes(1);
   });
 });
