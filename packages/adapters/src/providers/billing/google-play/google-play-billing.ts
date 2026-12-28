@@ -1,5 +1,5 @@
 import type { KeyObject } from "node:crypto";
-import { createPublicKey, createSign, verify } from "node:crypto";
+import { createPublicKey, createSign } from "node:crypto";
 import type {
   BillingSubscriptionSnapshot,
   BillingSubscriptionStatus,
@@ -16,14 +16,13 @@ import {
 import { readBoundedJsonResponse } from "@rakazo/core";
 import { z } from "zod";
 import { storeSubscriptionSnapshot } from "../../../billing/store-snapshot.js";
+import { verifyPubSubPushToken } from "../../../webhooks/pubsub-push.js";
 
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const API_BASE = "https://androidpublisher.googleapis.com/androidpublisher/v3/applications";
 const CERTS_URL = "https://www.googleapis.com/oauth2/v3/certs";
 const SCOPE = "https://www.googleapis.com/auth/androidpublisher";
-const PUSH_ISSUERS = new Set(["accounts.google.com", "https://accounts.google.com"]);
 const MAX_RESPONSE_BYTES = 1024 * 1024;
-const CLOCK_SKEW_MS = 5 * 60 * 1000;
 const CERTS_TTL_MS = 60 * 60 * 1000;
 /** A push signed by a key not yet fetched refetches the keys at most this often. */
 const CERTS_REFETCH_MS = 60 * 1000;
@@ -74,15 +73,6 @@ const notificationSchema = z.object({
     .object({ purchaseToken: z.string().min(1), productType: z.number() })
     .optional(),
 });
-const pushClaimsSchema = z.object({
-  iss: z.string(),
-  aud: z.string(),
-  exp: z.number(),
-  iat: z.number(),
-  email: z.string(),
-  email_verified: z.boolean(),
-});
-
 /** The own-key plan sold through Google Play, read with the Play Developer API. */
 export class GooglePlayBillingProvider implements StoreBillingProvider {
   private readonly fetch: typeof fetch;
@@ -245,34 +235,13 @@ export class GooglePlayBillingProvider implements StoreBillingProvider {
    * Any Google account can mint one for any audience, so the account is checked too.
    */
   private async authenticPush(jwt: string): Promise<boolean> {
-    const [header, payload, signature, ...rest] = jwt.split(".");
-    if (!header || !payload || !signature || rest.length) return false;
-    const parsedHeader = z
-      .object({ alg: z.literal("RS256"), kid: z.string() })
-      .safeParse(parseJson(base64UrlText(header)));
-    if (!parsedHeader.success) return false;
-    const key = await this.signingKey(parsedHeader.data.kid);
-    if (
-      !key ||
-      !verify(
-        "RSA-SHA256",
-        Buffer.from(`${header}.${payload}`),
-        key,
-        Buffer.from(signature, "base64url"),
-      )
-    )
-      return false;
-    const claims = pushClaimsSchema.safeParse(parseJson(base64UrlText(payload)));
-    if (!claims.success) return false;
-    const now = this.now();
-    return (
-      PUSH_ISSUERS.has(claims.data.iss) &&
-      claims.data.aud === this.config.pushAudience &&
-      claims.data.email === this.config.serviceAccount.clientEmail &&
-      claims.data.email_verified &&
-      claims.data.exp * 1000 > now - CLOCK_SKEW_MS &&
-      claims.data.iat * 1000 < now + CLOCK_SKEW_MS
-    );
+    return verifyPubSubPushToken({
+      jwt,
+      audience: this.config.pushAudience,
+      email: this.config.serviceAccount.clientEmail,
+      now: this.now(),
+      signingKey: (kid) => this.signingKey(kid),
+    });
   }
 
   private async signingKey(kid: string): Promise<KeyObject | undefined> {
@@ -373,10 +342,6 @@ function signJwt(claims: Record<string, unknown>, privateKey: string): string {
   const unsigned = `${encode({ alg: "RS256", typ: "JWT" })}.${encode(claims)}`;
   const signature = createSign("RSA-SHA256").update(unsigned).sign(privateKey, "base64url");
   return `${unsigned}.${signature}`;
-}
-
-function base64UrlText(value: string) {
-  return Buffer.from(value, "base64url").toString("utf8");
 }
 
 function parseJson(text: string): unknown {

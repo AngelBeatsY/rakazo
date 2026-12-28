@@ -1,5 +1,5 @@
 import type { KeyObject } from "node:crypto";
-import { createPublicKey, verify } from "node:crypto";
+import { createPublicKey } from "node:crypto";
 import type {
   AppTriggerOAuthExchangeResult,
   AppTriggerProvider,
@@ -15,6 +15,7 @@ import type {
   StoredTriggerAccount,
   VerifyWebhookInput,
 } from "../../../triggers/trigger-helpers.js";
+import { verifyPubSubPushToken } from "../../../webhooks/pubsub-push.js";
 
 const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
@@ -24,11 +25,9 @@ const GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1/users/me";
 const GMAIL_SCOPES = ["https://www.googleapis.com/auth/gmail.readonly", "openid", "email"].join(
   " ",
 );
-const PUSH_ISSUERS = new Set(["accounts.google.com", "https://accounts.google.com"]);
 const REQUEST_TIMEOUT_MS = 15_000;
 const CERTS_TTL_MS = 60 * 60 * 1000;
 const CERTS_REFETCH_MS = 60 * 1000;
-const CLOCK_SKEW_MS = 5 * 60 * 1000;
 const MAX_MESSAGES_PER_PUSH = 25;
 
 export interface GmailTriggerConfig {
@@ -97,15 +96,6 @@ const gmailNotificationSchema = z.object({
   historyId: z.union([z.string(), z.number()]).transform((v) => String(v)),
 });
 
-const pushClaimsSchema = z.object({
-  iss: z.string(),
-  aud: z.string(),
-  email: z.string().optional(),
-  email_verified: z.boolean().optional(),
-  exp: z.number(),
-  iat: z.number(),
-});
-
 const certsSchema = z.object({
   keys: z.array(z.object({ kid: z.string() }).passthrough()),
 });
@@ -155,10 +145,6 @@ function parseJson(raw: string): unknown {
   } catch {
     return null;
   }
-}
-
-function base64UrlText(part: string): string {
-  return Buffer.from(part, "base64url").toString("utf8");
 }
 
 function headerValue(
@@ -461,35 +447,13 @@ export class GmailTriggerProvider implements AppTriggerProvider {
   }
 
   private async authenticPush(jwt: string): Promise<boolean> {
-    const [header, payload, signature, ...rest] = jwt.split(".");
-    if (!header || !payload || !signature || rest.length) return false;
-    const parsedHeader = z
-      .object({ alg: z.literal("RS256"), kid: z.string() })
-      .safeParse(parseJson(base64UrlText(header)));
-    if (!parsedHeader.success) return false;
-    const key = await this.signingKey(parsedHeader.data.kid);
-    if (
-      !key ||
-      !verify(
-        "RSA-SHA256",
-        Buffer.from(`${header}.${payload}`),
-        key,
-        Buffer.from(signature, "base64url"),
-      )
-    ) {
-      return false;
-    }
-    const claims = pushClaimsSchema.safeParse(parseJson(base64UrlText(payload)));
-    if (!claims.success) return false;
-    const now = this.now();
-    if (!PUSH_ISSUERS.has(claims.data.iss)) return false;
-    if (claims.data.aud !== this.config.pushAudience) return false;
-    if (claims.data.email !== this.config.pushServiceAccount || !claims.data.email_verified) {
-      return false;
-    }
-    return (
-      claims.data.exp * 1000 > now - CLOCK_SKEW_MS && claims.data.iat * 1000 < now + CLOCK_SKEW_MS
-    );
+    return verifyPubSubPushToken({
+      jwt,
+      audience: this.config.pushAudience,
+      email: this.config.pushServiceAccount,
+      now: this.now(),
+      signingKey: (kid) => this.signingKey(kid),
+    });
   }
 
   private async signingKey(kid: string): Promise<KeyObject | undefined> {
